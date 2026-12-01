@@ -3,6 +3,7 @@ import { embed } from './embed';
 import { Trace, preview } from './trace';
 
 const MAX_CHUNKS_PER_FILE = 300;
+const DELETE_BATCH = 100;   // Vectorize rejects deleteByIds calls with more IDs than this (error 40007)
 
 export default {
 	async fetch(req, env): Promise<Response> {
@@ -90,8 +91,12 @@ async function ingest(req: Request, env: Env, trace: Trace, wantTrace: boolean) 
 	if (stale.length) {
 		await trace.stage('delete_stale', async (info) => {
 			Object.assign(info, { candidateIds: stale.length, first: stale[0], last: stale.at(-1) });
-			const res: any = await env.VECTORIZE.deleteByIds(stale);
-			info.mutationId = res?.mutationId;
+			const mutationIds: string[] = [];
+			info.mutationIds = mutationIds;   // set up front, so batches that succeeded are traced even if a later one throws
+			for (let i = 0; i < stale.length; i += DELETE_BATCH) {
+				const res: any = await env.VECTORIZE.deleteByIds(stale.slice(i, i + DELETE_BATCH));
+				mutationIds.push(res?.mutationId);
+			}
 		});
 	}
 

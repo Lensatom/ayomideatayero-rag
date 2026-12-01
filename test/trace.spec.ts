@@ -59,6 +59,28 @@ describe('stage tracing', () => {
 		expect(sent).toBe('application/pdf');
 	});
 
+	it('deletes stale chunk IDs in batches Vectorize accepts', async () => {
+		const batches: string[][] = [];
+		let upserted: string[] = [];
+		const env = fakeEnv({
+			VECTORIZE: {
+				upsert: async (v: { id: string }[]) => ((upserted = v.map((x) => x.id)), { mutationId: 'up-1' }),
+				deleteByIds: async (ids: string[]) => {
+					if (ids.length > 100) throw new Error('VECTOR_DELETE_ERROR (code = 40007)');
+					batches.push(ids);
+					return { mutationId: `del-${batches.length}` };
+				},
+			},
+		});
+		const res = await post('/ingest?trace=1', { key: 'cv.md' }, env);
+		expect(res.status).toBe(200);
+		// Together, the written and deleted IDs cover all 300 slots exactly once.
+		expect(new Set([...upserted, ...batches.flat()]).size).toBe(300);
+		expect(upserted.length + batches.flat().length).toBe(300);
+		const { trace } = await res.json<any>();
+		expect(trace.stages.at(-1).info.mutationIds).toEqual(['del-1', 'del-2', 'del-3']);
+	});
+
 	it('keeps 404 for a missing object', async () => {
 		const res = await post('/ingest?trace=1', { key: 'nope.md' });
 		expect(res.status).toBe(404);
