@@ -7,8 +7,8 @@ const DELETE_BATCH = 100;   // Vectorize rejects deleteByIds calls with more IDs
 
 export default {
 	async fetch(req, env): Promise<Response> {
-		// if (req.headers.get('Authorization') !== `Bearer ${env.ADMIN_TOKEN}`)
-		// 	return new Response('Unauthorized', { status: 401 });
+		if (req.headers.get('Authorization') !== `Bearer ${env.ADMIN_TOKEN}`)
+			return new Response('Unauthorized', { status: 401 });
 
 		const { pathname, searchParams } = new URL(req.url);
 		const handler = req.method === 'POST' ? { '/ingest': ingest, '/search': search }[pathname] : undefined;
