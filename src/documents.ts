@@ -4,12 +4,17 @@
 // ingesting it, ingested (again) at any time, and taken out of the index while the file stays.
 // For each one, under EXTRACTED_PREFIX, we keep the text extracted from it, with its index state in the custom
 // metadata: { chunks, ingestedAt } after an ingest, { indexed: '0', unindexedAt } after it was taken out.
+// While an ingest is writing, `written` holds the most chunk IDs the file can have in Vectorize, so a failed ingest
+// still leaves an exact record of what to delete. A file's chunk IDs are always 0…n-1 (see idPrefix).
 
 import { chunkText } from './chunk';
 import { embed } from './embed';
 import { Trace, preview } from './trace';
 
-export const MAX_CHUNKS_PER_FILE = 300;
+export const MAX_CHUNKS_PER_FILE = 1000;
+/** The old cap. Files ingested before chunk counts were recorded have at most this many, so it bounds their cleanup. */
+const LEGACY_MAX_CHUNKS = 300;
+const UPSERT_BATCH = 1000;  // Vectorize's per-call upsert limit from a Worker
 const DELETE_BATCH = 100;   // Vectorize rejects deleteByIds calls with more IDs than this (error 40007)
 const GET_BATCH = 20;       // getByIds has no documented cap; stay small, since every vector comes back with its values
 export const DOCS_PREFIX = 'rag/';
@@ -128,26 +133,41 @@ export async function ingestObject(env: Env, key: string, title: string | undefi
 		return v;
 	});
 
+	// Before writing, record the most chunk IDs the file may have once this write lands (old or new, whichever is
+	// more), so that if anything below fails, the next ingest or delete still knows exactly what to remove.
+	const previous = await trace.stage('previous_chunks', async (info) => {
+		const extracted = await env.DOCS.head(EXTRACTED_PREFIX + key);
+		const n = writtenChunks(extracted);
+		Object.assign(info, { count: n, recorded: extracted?.customMetadata ?? null });
+		const written = Math.max(n, chunks.length);
+		await env.DOCS.put(EXTRACTED_PREFIX + key, text, {
+			httpMetadata: { contentType: 'text/markdown; charset=utf-8' },
+			customMetadata: { ...extracted?.customMetadata, written: String(written) },
+		});
+		return n;
+	});
+
 	// Deterministic IDs (file hash + position): re-ingesting the same file overwrites instead of duplicating.
 	const prefix = await idPrefix(key);
 	await trace.stage('upsert', async (info) => {
-		Object.assign(info, { idPrefix: prefix, vectors: chunks.length });
-		const res: any = await env.VECTORIZE.upsert(
-			chunks.map((c, i) => ({
-				id: `${prefix}-${i}`,
-				values: vectors[i],
-				metadata: { source: key, section: c.section, text: c.text },
-			})),
-		);
-		info.mutationId = res?.mutationId;   // Vectorize applies writes asynchronously; this identifies the write
+		const mutationIds: string[] = [];
+		Object.assign(info, { idPrefix: prefix, vectors: chunks.length, mutationIds });
+		for (let i = 0; i < chunks.length; i += UPSERT_BATCH) {
+			const res: any = await env.VECTORIZE.upsert(
+				chunks.slice(i, i + UPSERT_BATCH).map((c, j) => ({
+					id: `${prefix}-${i + j}`,
+					values: vectors[i + j],
+					metadata: { source: key, section: c.section, text: c.text },
+				})),
+			);
+			mutationIds.push(res?.mutationId);   // Vectorize applies writes asynchronously; this identifies the write
+		}
 	});
 
-	// If the file got shorter, remove the leftover chunk IDs from the previous version.
-	if (chunks.length < MAX_CHUNKS_PER_FILE) {
+	// If the file got shorter, remove exactly the chunk IDs the previous version had beyond the new end.
+	if (previous > chunks.length) {
 		await trace.stage('delete_stale', async (info) => {
-			const mutationIds: string[] = [];
-			Object.assign(info, { from: chunks.length, mutationIds });
-			mutationIds.push(...(await deleteVectors(env, prefix, chunks.length)));
+			Object.assign(info, { from: chunks.length, to: previous, mutationIds: await deleteVectors(env, prefix, chunks.length, previous) });
 		});
 	}
 
@@ -186,9 +206,24 @@ export async function idPrefix(key: string) {
 	return [...new Uint8Array(hash)].slice(0, 6).map((b) => b.toString(16).padStart(2, '0')).join('');   // IDs must stay short
 }
 
-/** Deletes chunk IDs `from`…MAX_CHUNKS_PER_FILE-1 of a file. Returns the mutation IDs. */
-async function deleteVectors(env: Env, prefix: string, from: number): Promise<string[]> {
-	const ids = Array.from({ length: MAX_CHUNKS_PER_FILE - from }, (_, i) => `${prefix}-${from + i}`);
+/**
+ * How many chunk IDs (0…n-1) a file may have in Vectorize, from what the extracted text records: the bound an
+ * unfinished ingest left, else the last ingest's count, else 0 after an unindex. A file with no record (put into R2
+ * directly, or ingested before counts were kept) may have up to the old cap.
+ */
+function writtenChunks(extracted: R2Object | null | undefined): number {
+	const meta = extracted?.customMetadata;
+	for (const v of [meta?.written, meta?.chunks]) {
+		const n = Number(v);
+		if (v !== undefined && Number.isInteger(n) && n >= 0) return n;
+	}
+	if (meta?.indexed === '0') return 0;
+	return LEGACY_MAX_CHUNKS;
+}
+
+/** Deletes chunk IDs `from`…`to`-1 of a file. Returns the mutation IDs. */
+async function deleteVectors(env: Env, prefix: string, from: number, to: number): Promise<string[]> {
+	const ids = Array.from({ length: Math.max(0, to - from) }, (_, i) => `${prefix}-${from + i}`);
 	const mutationIds: string[] = [];
 	for (let i = 0; i < ids.length; i += DELETE_BATCH) {
 		const res: any = await env.VECTORIZE.deleteByIds(ids.slice(i, i + DELETE_BATCH));
@@ -308,7 +343,8 @@ export async function unindexDocument(env: Env, key: string, trace: Trace) {
 	await headDocument(env, key);
 	await trace.stage('delete_vectors', async (info) => {
 		const prefix = await idPrefix(key);
-		Object.assign(info, { idPrefix: prefix, mutationIds: await deleteVectors(env, prefix, 0) });
+		const count = writtenChunks(await env.DOCS.head(EXTRACTED_PREFIX + key));
+		Object.assign(info, { idPrefix: prefix, count, mutationIds: await deleteVectors(env, prefix, 0, count) });
 	});
 	// Keep the extracted text (the admin still shows it), but record that the file is out of the index.
 	await trace.stage('mark_unindexed', async (info) => {
@@ -401,7 +437,9 @@ export async function removeDocument(env: Env, key: string, trace: Trace) {
 	assertDocumentKey(key);
 	await trace.stage('delete', async (info) => {
 		const prefix = await idPrefix(key);
+		// Vectors first: the extracted text holds the only record of how many there are.
+		const count = writtenChunks(await env.DOCS.head(EXTRACTED_PREFIX + key));
+		Object.assign(info, { key, idPrefix: prefix, count, mutationIds: await deleteVectors(env, prefix, 0, count) });
 		await env.DOCS.delete([key, EXTRACTED_PREFIX + key]);
-		Object.assign(info, { key, idPrefix: prefix, mutationIds: await deleteVectors(env, prefix, 0) });
 	});
 }
