@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { chunkText } from '../src/chunk';
+import { chunkText, CHUNK_SIZE } from '../src/chunk';
 
 describe('chunkText', () => {
 	it('keeps the heading path and ignores # lines inside code fences', async () => {
@@ -13,7 +13,7 @@ describe('chunkText', () => {
 		const words = Array.from({ length: 1200 }, (_, i) => `word${i}`);
 		const chunks = await chunkText(`# Long\n\n${words.join(' ')}`, 'Doc');
 		expect(chunks.length).toBeGreaterThan(1);
-		for (const c of chunks) expect(c.text.length).toBeLessThanOrEqual(1400);
+		for (const c of chunks) expect(c.text.length).toBeLessThanOrEqual(CHUNK_SIZE);
 		const all = chunks.map((c) => c.text).join(' ');
 		for (const w of words) expect(all).toMatch(new RegExp(`\\b${w}\\b`));
 		const lastOfFirst = chunks[0].text.split(' ').at(-1)!;

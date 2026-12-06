@@ -3,8 +3,10 @@ import { MarkdownTextSplitter, RecursiveCharacterTextSplitter } from '@langchain
 export type Chunk = { section: string; text: string };
 export type ChunkFormat = 'markdown' | 'text';
 
-const CHUNK_SIZE = 1400;     // ≈ 350 tokens (≈ 4 characters per token)
-const CHUNK_OVERLAP = 200;   // carried into the next chunk so a sentence cut at a boundary is still found whole
+// Small chunks keep each vector about one thing (a role, a project, a skill set), so a question matches the
+// passage that answers it instead of a long chunk where the answer is diluted by everything around it.
+export const CHUNK_SIZE = 600;     // ≈ 150 tokens (≈ 4 characters per token)
+export const CHUNK_OVERLAP = 100;  // carried into the next chunk so a sentence cut at a boundary is still found whole
 
 const splitters = {
 	// Splits on headings, code fences, horizontal rules, then paragraphs, lines, words.
