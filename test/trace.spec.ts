@@ -12,21 +12,22 @@ function fakeEnv(overrides: Record<string, unknown> = {}) {
 			deleteByIds: async () => ({ mutationId: 'del-1' }),
 			query: async () => ({ count: 1, matches: [{ id: 'a-0', score: 0.87654, metadata: { source: 'cv.md', section: 'CV', text: 'hi' } }] }),
 		},
+		ADMIN_TOKEN: 'test-token',
 		...overrides,
 	} as unknown as Env;
 }
 
 const post = (path: string, body: unknown, env = fakeEnv()) =>
-	worker.fetch(new Request(`http://x${path}`, { method: 'POST', body: JSON.stringify(body) }) as any, env);
+	worker.fetch(new Request(`http://x${path}`, { method: 'POST', headers: { Authorization: 'Bearer test-token' }, body: JSON.stringify(body) }) as any, env);
 
 const names = (trace: any) => trace.stages.map((s: any) => s.stage);
 
 describe('stage tracing', () => {
-	it('reports every ingest stage, including silently dropped text', async () => {
+	it('reports every ingest stage', async () => {
 		const res = await post('/ingest?trace=1', { key: 'cv.md' });
 		const { trace, chunks } = await res.json<any>();
 		expect(names(trace)).toEqual(['parse_request', 'fetch_object', 'extract_text', 'chunk', 'embed.batch', 'embed', 'upsert', 'delete_stale']);
-		expect(trace.stages.find((s: any) => s.stage === 'chunk').info).toMatchObject({ count: chunks, truncatedParagraphs: 1, droppedChars: 600 });
+		expect(trace.stages.find((s: any) => s.stage === 'chunk').info).toMatchObject({ count: chunks, format: 'markdown' });
 		expect(trace.stages.find((s: any) => s.stage === 'upsert').info.mutationId).toBe('up-1');
 		expect(res.headers.get('X-Trace-Id')).toBe(trace.id);
 	});

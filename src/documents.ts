@@ -109,17 +109,12 @@ export async function ingestObject(env: Env, key: string, title: string | undefi
 		return t;
 	});
 
-	const chunks = await trace.stage('chunk', (info) => {
-		let truncatedParagraphs = 0;
-		let droppedChars = 0;
-		const out = chunkText(text, title || obj.customMetadata?.title || key, (dropped) => {
-			truncatedParagraphs++;
-			droppedChars += dropped;
-		});
+	const chunks = await trace.stage('chunk', async (info) => {
+		const format = /\.txt$/i.test(key) ? 'text' : 'markdown';   // everything else is Markdown, as written or from toMarkdown
+		const out = await chunkText(text, title || obj.customMetadata?.title || key, format);
 		Object.assign(info, {
+			format,
 			count: out.length,
-			truncatedParagraphs,
-			droppedChars,
 			chunks: out.map((c, i) => ({ i, section: preview(c.section), chars: c.text.length, preview: preview(c.text) })),
 		});
 		if (out.length > MAX_CHUNKS_PER_FILE) throw new HttpError(422, `Too many chunks (${out.length}, max ${MAX_CHUNKS_PER_FILE})`);

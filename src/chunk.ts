@@ -1,46 +1,59 @@
+import { MarkdownTextSplitter, RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
+
 export type Chunk = { section: string; text: string };
+export type ChunkFormat = 'markdown' | 'text';
 
-const MAX_CHARS = 1400;   // ≈ 350 tokens (≈ 4 characters per token)
+const CHUNK_SIZE = 1400;     // ≈ 350 tokens (≈ 4 characters per token)
+const CHUNK_OVERLAP = 200;   // carried into the next chunk so a sentence cut at a boundary is still found whole
 
-// `onTruncate` is told how many characters were dropped from each oversized paragraph.
-export function chunkText(raw: string, docTitle: string, onTruncate?: (dropped: number) => void): Chunk[] {
-  const lines = raw.replace(/\r\n/g, '\n').split('\n');
-  const sections: { heading: string; body: string[] }[] = [{ heading: '', body: [] }];
-  const path: string[] = [];
+const splitters = {
+	// Splits on headings, code fences, horizontal rules, then paragraphs, lines, words.
+	markdown: new MarkdownTextSplitter({ chunkSize: CHUNK_SIZE, chunkOverlap: CHUNK_OVERLAP }),
+	// Splits on paragraphs, then lines, then words.
+	text: new RecursiveCharacterTextSplitter({ chunkSize: CHUNK_SIZE, chunkOverlap: CHUNK_OVERLAP }),
+};
 
-  // 1. Split by markdown headings, tracking the heading path ("Experience > Squad").
-  for (const line of lines) {
-    const h = line.match(/^(#{1,6})\s+(.*)/);
-    if (h) {
-      path.length = h[1].length - 1;
-      path[h[1].length - 1] = h[2].trim();
-      sections.push({ heading: path.filter(Boolean).join(' > '), body: [] });
-    } else {
-      sections.at(-1)!.body.push(line);
-    }
-  }
+/**
+ * Splits a document into chunks no longer than CHUNK_SIZE. Markdown is first cut at its headings, so every chunk
+ * stays inside one section and carries that section's heading path ("CV > Experience > Squad"); LangChain's
+ * splitter then cuts long sections at the most natural boundary it can find. Nothing is truncated.
+ */
+export async function chunkText(raw: string, docTitle: string, format: ChunkFormat = 'markdown'): Promise<Chunk[]> {
+	const text = raw.replace(/\r\n/g, '\n');
+	const sections = format === 'markdown' ? splitByHeadings(text) : [{ heading: '', body: text }];
+	const chunks: Chunk[] = [];
+	for (const s of sections) {
+		if (!s.body.trim()) continue;
+		const section = [docTitle, s.heading].filter(Boolean).join(' > ');
+		for (const piece of await splitters[format].splitText(s.body)) {
+			const t = piece.trim();
+			if (t) chunks.push({ section, text: t });
+		}
+	}
+	return chunks;
+}
 
-  // 2. Within each section, pack paragraphs up to MAX_CHARS, carrying the last paragraph forward as overlap.
-  const chunks: Chunk[] = [];
-  for (const s of sections) {
-    const paras = s.body.join('\n').split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
-    const section = [docTitle, s.heading].filter(Boolean).join(' > ');
-    let buf: string[] = [];
+/** Cuts Markdown at its headings, tracking the heading path. Lines inside ``` or ~~~ fences are never headings. */
+function splitByHeadings(text: string): { heading: string; body: string }[] {
+	const sections: { heading: string; body: string[] }[] = [{ heading: '', body: [] }];
+	const path: string[] = [];
+	let fence: string | null = null;
 
-    const flush = () => {
-      if (buf.length) chunks.push({ section, text: buf.join('\n\n') });
-      buf = buf.length > 1 ? [buf.at(-1)!] : [];   // overlap: keep the last paragraph
-    };
-
-    for (const p of paras) {
-      if (p.length > MAX_CHARS) onTruncate?.(p.length - MAX_CHARS);
-      const piece = p.length > MAX_CHARS ? p.slice(0, MAX_CHARS) : p;  // guard against huge paragraphs
-      if (buf.join('\n\n').length + piece.length > MAX_CHARS) flush();
-      buf.push(piece);
-    }
-    if (buf.length) chunks.push({ section, text: buf.join('\n\n') });
-  }
-
-  // Drop duplicates the overlap can create in tiny sections.
-  return chunks.filter((c, i) => i === 0 || c.text !== chunks[i - 1].text);
+	for (const line of text.split('\n')) {
+		const f = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+		if (f) {
+			if (!fence) fence = f[1][0];
+			else if (f[1][0] === fence) fence = null;
+		}
+		const h = !fence && !f ? line.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/) : null;
+		if (h) {
+			const level = h[1].length;
+			path.length = level - 1;
+			path[level - 1] = h[2].trim();
+			sections.push({ heading: path.filter(Boolean).join(' > '), body: [] });
+		} else {
+			sections.at(-1)!.body.push(line);
+		}
+	}
+	return sections.map((s) => ({ heading: s.heading, body: s.body.join('\n') }));
 }
